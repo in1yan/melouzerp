@@ -14,6 +14,7 @@ import {
   HardDrive,
   LayoutDashboard,
   Layers,
+  Loader2,
   MessageSquare,
   Plus,
   Settings,
@@ -54,6 +55,7 @@ export function Sidebar() {
   const { workspace, workspaces, selectWorkspace, refresh } = useWorkspace();
   const [collapsed, setCollapsed] = useState(false);
   const [mobileOpen, setMobileOpen] = useState(false);
+  const [pendingNav, setPendingNav] = useState<{ href: string; fromPathname: string } | null>(null);
 
   useEffect(() => {
     const open = () => setMobileOpen(true);
@@ -138,21 +140,30 @@ export function Sidebar() {
         ).map((item) => {
           const active =
             item.href === "/dashboard" ? pathname === "/dashboard" : pathname.startsWith(item.href);
+          const pending =
+            pendingNav?.href === item.href && pendingNav.fromPathname === pathname && !active;
           return (
             <Link
               key={item.label}
               href={item.href}
-              onClick={() => setMobileOpen(false)}
+              onClick={() => {
+                setMobileOpen(false);
+                if (!active) setPendingNav({ href: item.href, fromPathname: pathname });
+              }}
               title={collapsed ? item.label : undefined}
               className={cn(
                 "flex items-center gap-2.5 rounded-md px-2.5 py-2 text-[13px] transition-colors",
-                active
+                active || pending
                   ? "bg-sidebar-accent font-medium text-sidebar-accent-foreground"
                   : "text-sidebar-foreground/75 hover:bg-sidebar-accent hover:text-sidebar-foreground",
                 collapsed && "justify-center px-1.5"
               )}
             >
-              <item.icon className="h-4 w-4 shrink-0" />
+              {pending ? (
+                <Loader2 className="h-4 w-4 shrink-0 animate-spin text-primary" />
+              ) : (
+                <item.icon className="h-4 w-4 shrink-0" />
+              )}
               {!collapsed && <span className="truncate">{item.label}</span>}
             </Link>
           );

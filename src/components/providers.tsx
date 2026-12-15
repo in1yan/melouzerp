@@ -1,7 +1,8 @@
 "use client";
 
-import { createContext, useContext, useEffect, useState } from "react";
+import { Suspense, createContext, useContext, useEffect, useState } from "react";
 import { Toaster } from "sonner";
+import { NavigationProgress } from "@/components/shared/navigation-progress";
 
 type Theme = "light" | "dark" | "system";
 
@@ -58,6 +59,9 @@ export function Providers({ children }: { children: React.ReactNode }) {
 
   return (
     <ThemeContext.Provider value={{ resolvedTheme, setTheme: changeTheme }}>
+      <Suspense fallback={null}>
+        <NavigationProgress />
+      </Suspense>
       {children}
       <Toaster position="top-right" richColors closeButton />
     </ThemeContext.Provider>
