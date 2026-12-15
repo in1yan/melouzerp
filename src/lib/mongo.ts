@@ -1,4 +1,5 @@
 import { MongoClient, type Db } from "mongodb";
+import { getCloudflareContext } from "@opennextjs/cloudflare";
 
 /**
  * MongoDB connection layer.
@@ -68,11 +69,42 @@ const globalRef = globalThis as typeof globalThis & {
   __melouzMongo?: Promise<MongoHandle>;
 };
 
+const requestConnections = new WeakMap<object, Promise<MongoHandle>>();
+let indexesEnsured = false;
+
+function isCloudflareWorkers(): boolean {
+  return typeof navigator !== "undefined" && navigator.userAgent === "Cloudflare-Workers";
+}
+
 /**
- * Returns the shared connection. The promise is cached on `globalThis` so the
- * Next.js dev server does not open a new pool on every hot reload.
+ * Returns the shared connection.
+ *
+ * In Node.js, the promise is cached on `globalThis` so the Next.js dev server
+ * does not open a new pool on every hot reload. In Cloudflare Workers, I/O
+ * objects cannot be shared across request contexts, so connections are scoped
+ * to the current request's `ExecutionContext`.
  */
 export async function getMongo(): Promise<MongoHandle> {
+  if (isCloudflareWorkers()) {
+    try {
+      const { ctx } = await getCloudflareContext({ async: true });
+      if (ctx) {
+        let pending = requestConnections.get(ctx);
+        if (!pending) {
+          pending = connect({ maxPoolSize: 1 }).catch((err) => {
+            requestConnections.delete(ctx);
+            throw err;
+          });
+          requestConnections.set(ctx, pending);
+        }
+        return pending;
+      }
+    } catch {
+      // Outside a request context — fall through to a fresh connection.
+    }
+    return connect({ maxPoolSize: 1 });
+  }
+
   if (!globalRef.__melouzMongo) {
     globalRef.__melouzMongo = connect().catch((err) => {
       // Allow a later request to retry (e.g. the database was not up yet).
@@ -96,18 +128,22 @@ export async function closeMongo(): Promise<void> {
   }
 }
 
-async function connect(): Promise<MongoHandle> {
+async function connect(options?: { maxPoolSize?: number }): Promise<MongoHandle> {
   const uri = mongoUri();
   const client = new MongoClient(uri, {
     appName: "melouz-os",
     serverSelectionTimeoutMS: intEnv("MONGODB_SERVER_SELECTION_TIMEOUT_MS", 8000),
     connectTimeoutMS: intEnv("MONGODB_CONNECT_TIMEOUT_MS", 10000),
-    maxPoolSize: intEnv("MONGODB_MAX_POOL_SIZE", 10),
+    minPoolSize: 0,
+    maxPoolSize: options?.maxPoolSize ?? intEnv("MONGODB_MAX_POOL_SIZE", 10),
     retryWrites: true,
   });
   await client.connect();
   const db = client.db(mongoDbName(uri));
-  await ensureIndexes(db);
+  if (!indexesEnsured) {
+    await ensureIndexes(db);
+    indexesEnsured = true;
+  }
   return { client, db };
 }
 

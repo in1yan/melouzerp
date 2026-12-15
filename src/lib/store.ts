@@ -345,10 +345,13 @@ function invalidateCache(): void {
   cache = null;
 }
 
-/** Serializes mutations inside this process. */
+/** Serializes mutations inside this process (skipped in Workers to avoid cross-request promises). */
 let queue: Promise<unknown> = Promise.resolve();
 
 function enqueue<T>(fn: () => Promise<T>): Promise<T> {
+  if (typeof navigator !== "undefined" && navigator.userAgent === "Cloudflare-Workers") {
+    return fn();
+  }
   const run = queue.then(fn, fn);
   queue = run.then(
     () => undefined,
