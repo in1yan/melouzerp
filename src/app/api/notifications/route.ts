@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
-import { mutate, readDB } from "@/lib/store";
+import { markNotificationsRead, readDB } from "@/lib/store";
 import { requireUser, handleApiError, parseBody } from "@/lib/api";
 
 export async function GET() {
@@ -32,13 +32,7 @@ export async function PATCH(req: Request) {
     if (!body.all && (!body.ids || body.ids.length === 0)) {
       return NextResponse.json({ ok: true });
     }
-    await mutate((db) => {
-      for (const n of db.notifications) {
-        if (n.user_id !== user.id) continue;
-        if (body.all) n.read = true;
-        else if (body.ids && body.ids.includes(n.id)) n.read = true;
-      }
-    });
+    await markNotificationsRead(user.id, body.all ? undefined : body.ids);
     return NextResponse.json({ ok: true });
   } catch (err) {
     return handleApiError(err);

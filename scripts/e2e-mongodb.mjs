@@ -253,6 +253,18 @@ async function run() {
   {
     const notes = await employee.json("/api/notifications");
     check("employee has notifications", notes.status === 200 && notes.body.notifications.length > 0, `count ${notes.body?.notifications?.length}`);
+    const notificationId = notes.body?.notifications?.find((note) => !note.read)?.id;
+    check("employee has an unread notification", Boolean(notificationId));
+    const markedNotification = await employee.json("/api/notifications", {
+      method: "PATCH",
+      body: { ids: [notificationId] },
+    });
+    const refreshedNotes = await employee.json("/api/notifications");
+    check(
+      "mark notification read",
+      markedNotification.status === 200 &&
+        refreshedNotes.body?.notifications?.find((note) => note.id === notificationId)?.read === true
+    );
 
     const comment = await employee.json(`/api/issues/${results.issueId}/comments`, {
       method: "POST",
@@ -294,6 +306,12 @@ async function run() {
     check("send message", msg.status === 201, `got ${msg.status}`);
     const thread = await lead.json(`/api/conversations/${results.conversationId}/messages`);
     check("lead sees the message", thread.body?.length === 1, JSON.stringify(thread.body).slice(0, 120));
+    const markRead = await lead.json(`/api/conversations/${results.conversationId}/messages?mark_read=1`);
+    const refreshedThread = await lead.json(`/api/conversations/${results.conversationId}/messages`);
+    check(
+      "mark message read",
+      markRead.status === 200 && refreshedThread.body?.[0]?.read_by?.includes(results.leadId)
+    );
   }
 
   console.log("\n== dashboard, search, performance, storage ==");

@@ -48,7 +48,9 @@ export async function GET(req: Request, ctx: Ctx) {
     });
 
     const markRead = new URL(req.url).searchParams.get("mark_read") === "1";
-    if (markRead) await markMessagesRead(id, user.id);
+    if (markRead && messages.some((message) => !message.read_by.includes(user.id))) {
+      await markMessagesRead(id, user.id);
+    }
     return NextResponse.json(messages);
   } catch (err) {
     return handleApiError(err);

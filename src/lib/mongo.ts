@@ -187,4 +187,5 @@ async function ensureIndexes(db: Db): Promise<void> {
   await plain("teams", { workspace_id: 1 });
   await plain("team_members", { user_id: 1 });
   await plain("sessions", { user_id: 1 });
+  await plain("sessions", { expires_at: 1 });
 }

@@ -280,6 +280,8 @@ against a local `mongod`, a Docker container or an Atlas cluster.
 3. `_melouz_meta` holds a `{writing, version}` state document. Readers re-check the version
    and the writing flag and retry, so nobody ever observes a half-written database. Reads
    are served from a 1 s cache that is invalidated on every write.
+4. Session operations and message/notification read markers use targeted atomic collection
+   writes instead of taking the global lease.
 
 ### Migration of the legacy JSON store
 - `scripts/migrate-json-to-mongodb.mjs` imports `~/.melouz-os/data/db.json` into MongoDB

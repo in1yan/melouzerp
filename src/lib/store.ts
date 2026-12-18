@@ -14,9 +14,10 @@ import type { DB } from "./types";
  *            order of the in-memory arrays (a few collections are written
  *            newest-first).
  *
- * Writes go through `mutate()`: it takes the MongoDB write lease, reloads a
- * fresh snapshot, applies the callback and writes back only the rows that
- * actually changed. Reads are served from a short lived cache and are
+ * General writes go through `mutate()`: it takes the MongoDB write lease,
+ * reloads a fresh snapshot, applies the callback and writes back only the rows
+ * that actually changed. Independent single-collection operations use
+ * targeted atomic writes. Reads are served from a short lived cache and are
  * re-validated against a version counter so a reader never observes a
  * half-written database.
  */
@@ -551,25 +552,45 @@ export async function markMessagesRead(conversationId: string, userId: string): 
     conversation_id: conversationId,
     read_by: { $ne: userId },
   };
-  if (!(await mongo.collection<RowDoc>("messages").findOne(filter, { projection: { _id: 1 } }))) {
-    return;
-  }
+  const result = await mongo
+    .collection<RowDoc>("messages")
+    .updateMany(filter, [
+      {
+        $set: {
+          read_by: { $concatArrays: [{ $ifNull: ["$read_by", []] }, [userId]] },
+        },
+      },
+    ]);
+  if (result.modifiedCount > 0) invalidateCache();
+}
 
-  await enqueue(async () => {
-    await withWriteLease(mongo, async (assertLease) => {
-      await assertLease();
-      const result = await mongo
-        .collection<RowDoc>("messages")
-        .updateMany(filter, [
-          {
-            $set: {
-              read_by: { $concatArrays: [{ $ifNull: ["$read_by", []] }, [userId]] },
-            },
-          },
-        ]);
-      return { value: undefined, changed: result.modifiedCount > 0 };
-    });
+export async function markNotificationsRead(userId: string, ids?: string[]): Promise<void> {
+  const filter: Filter<RowDoc> = { user_id: userId, read: { $ne: true } };
+  if (ids) filter._id = { $in: ids };
+  const { db: mongo } = await getMongo();
+  const result = await mongo.collection<RowDoc>("notifications").updateMany(filter, {
+    $set: { read: true },
   });
+  if (result.modifiedCount > 0) invalidateCache();
+}
+
+export async function insertSession(session: DB["sessions"][number]): Promise<void> {
+  const { db: mongo } = await getMongo();
+  await mongo.collection<RowDoc>("sessions").deleteMany({
+    expires_at: { $lte: session.created_at },
+  });
+  await mongo.collection<RowDoc>("sessions").insertOne({
+    _id: session.token_hash,
+    _ord: Date.now(),
+    ...session,
+  });
+  invalidateCache();
+}
+
+export async function deleteSession(tokenHash: string): Promise<void> {
+  const { db: mongo } = await getMongo();
+  const result = await mongo.collection<RowDoc>("sessions").deleteOne({ _id: tokenHash });
+  if (result.deletedCount > 0) invalidateCache();
 }
 
 /** Replaces the whole database with the given content. */

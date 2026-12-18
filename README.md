@@ -46,6 +46,8 @@ leads; leads see their employees).
   a mutation takes the MongoDB write lease, reloads a fresh snapshot, applies the change and
   writes back only the rows that actually changed. Reads are served from a short lived cache
   and validated against a version counter so a reader never sees a half-written database.
+  Session operations and message/notification read markers use targeted atomic writes instead
+  of taking the global write lease.
 - **Files** — uploaded proof-of-work files are stored as BSON binary in the
   `attachment_files` collection; the metadata lives next to it in `submission_attachments`.
 - **API** — REST route handlers under `src/app/api/**` with zod validation

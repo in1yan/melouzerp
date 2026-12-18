@@ -1,7 +1,7 @@
 import crypto from "crypto";
 import { promisify } from "util";
 import { cookies } from "next/headers";
-import { mutate, nowISO, readConsistent } from "./store";
+import { insertSession, readConsistent } from "./store";
 import type { Role, User, Workspace } from "./types";
 
 export const SESSION_COOKIE = "melouz_session";
@@ -36,15 +36,12 @@ export async function verifyPassword(password: string, stored: string): Promise<
 export async function createSession(userId: string): Promise<string> {
   const token = crypto.randomBytes(32).toString("base64url");
   const tokenHash = hashSessionToken(token);
-  await mutate((db) => {
-    const now = Date.now();
-    db.sessions = db.sessions.filter((s) => new Date(s.expires_at).getTime() > now);
-    db.sessions.push({
-      token_hash: tokenHash,
-      user_id: userId,
-      created_at: nowISO(),
-      expires_at: new Date(now + SESSION_TTL_MS).toISOString(),
-    });
+  const now = Date.now();
+  await insertSession({
+    token_hash: tokenHash,
+    user_id: userId,
+    created_at: new Date(now).toISOString(),
+    expires_at: new Date(now + SESSION_TTL_MS).toISOString(),
   });
   return token;
 }
