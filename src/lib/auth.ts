@@ -1,7 +1,7 @@
 import crypto from "crypto";
 import { promisify } from "util";
 import { cookies } from "next/headers";
-import { readDB, mutate, nowISO } from "./store";
+import { mutate, nowISO, readConsistent } from "./store";
 import type { Role, User, Workspace } from "./types";
 
 export const SESSION_COOKIE = "melouz_session";
@@ -70,49 +70,64 @@ export async function getSessionUser(): Promise<User | null> {
   const token = jar.get(SESSION_COOKIE)?.value;
   if (!token) return null;
   const tokenHash = hashSessionToken(token);
-  const db = await readDB();
-  const session = db.sessions.find((s) => s.token_hash === tokenHash);
-  if (!session) return null;
-  if (new Date(session.expires_at).getTime() < Date.now()) return null;
-  const user = db.users.find((u) => u.id === session.user_id);
-  if (!user) return null;
-  return user;
+  return readConsistent(async (read) => {
+    const [session] = await read("sessions", { _id: tokenHash });
+    if (!session || new Date(session.expires_at).getTime() < Date.now()) return null;
+    const [user] = await read("users", { _id: session.user_id });
+    return user ?? null;
+  });
 }
 
 export async function getUserWorkspaces(userId: string) {
-  const db = await readDB();
-  return db.workspace_members
-    .filter((m) => m.user_id === userId)
-    .map((m) => {
-      const ws = db.workspaces.find((w) => w.id === m.workspace_id);
-      if (!ws) return null;
-      return {
-        id: ws.id,
-        name: ws.name,
-        slug: ws.slug,
-        description: ws.description,
-        role: m.role,
-        is_company: ws.is_company,
-        project_count: db.projects.filter((p) => p.workspace_id === ws.id).length,
-        member_count: db.workspace_members.filter((x) => x.workspace_id === ws.id).length,
-        created_at: ws.created_at,
-      };
-    })
-    .filter((x): x is NonNullable<typeof x> => x !== null);
+  return readConsistent(async (read) => {
+    const memberships = await read("workspace_members", { user_id: userId });
+    const workspaceIds = [...new Set(memberships.map((m) => m.workspace_id))];
+    if (workspaceIds.length === 0) return [];
+
+    const [workspaces, projects, allMemberships] = await Promise.all([
+      read("workspaces", { _id: { $in: workspaceIds } }),
+      read("projects", { workspace_id: { $in: workspaceIds } }),
+      read("workspace_members", { workspace_id: { $in: workspaceIds } }),
+    ]);
+    const workspaceById = new Map(workspaces.map((workspace) => [workspace.id, workspace]));
+    const projectCounts = new Map<string, number>();
+    const memberCounts = new Map<string, number>();
+    for (const project of projects) {
+      projectCounts.set(project.workspace_id, (projectCounts.get(project.workspace_id) ?? 0) + 1);
+    }
+    for (const member of allMemberships) {
+      memberCounts.set(member.workspace_id, (memberCounts.get(member.workspace_id) ?? 0) + 1);
+    }
+
+    return memberships.flatMap((membership) => {
+      const workspace = workspaceById.get(membership.workspace_id);
+      if (!workspace) return [];
+      return [{
+        id: workspace.id,
+        name: workspace.name,
+        slug: workspace.slug,
+        description: workspace.description,
+        role: membership.role,
+        is_company: workspace.is_company,
+        project_count: projectCounts.get(workspace.id) ?? 0,
+        member_count: memberCounts.get(workspace.id) ?? 0,
+        created_at: workspace.created_at,
+      }];
+    });
+  });
 }
 
 export async function getMembership(
   workspaceId: string,
   userId: string
 ): Promise<{ role: Role; workspace: Workspace } | null> {
-  const db = await readDB();
-  const member = db.workspace_members.find(
-    (m) => m.workspace_id === workspaceId && m.user_id === userId
-  );
-  if (!member) return null;
-  const ws = db.workspaces.find((w) => w.id === workspaceId);
-  if (!ws) return null;
-  return { role: member.role, workspace: ws };
+  return readConsistent(async (read) => {
+    const [member] = await read("workspace_members", { workspace_id: workspaceId, user_id: userId });
+    if (!member) return null;
+    const [workspace] = await read("workspaces", { _id: workspaceId });
+    if (!workspace) return null;
+    return { role: member.role, workspace };
+  });
 }
 
 export function isAdminRole(role: Role): role is "admin" | "owner" {
@@ -128,7 +143,10 @@ export function isSuperiorRole(role: Role | undefined | null): boolean {
 }
 
 export async function findCompanyWorkspace() {
-  const db = await readDB();
-  const company = db.workspaces.find((w) => w.is_company) ?? db.workspaces[0];
-  return company ?? null;
+  return readConsistent(async (read) => {
+    const [company] = await read("workspaces", { is_company: true });
+    if (company) return company;
+    const [workspace] = await read("workspaces");
+    return workspace ?? null;
+  });
 }

@@ -1,5 +1,5 @@
 import crypto from "crypto";
-import type { AnyBulkWriteOperation, Db } from "mongodb";
+import type { AnyBulkWriteOperation, Db, Filter } from "mongodb";
 import { getMongo } from "./mongo";
 import type { DB } from "./types";
 /**
@@ -66,6 +66,7 @@ const LOCK_ID = "db-writer";
 const LOCK_TTL_MS = 30_000;
 /** How long a writer waits for the lease before giving up. */
 const LOCK_WAIT_MS = 20_000;
+const READ_CONSISTENCY_WAIT_MS = 5_000;
 
 export class StoreConsistencyError extends Error {
   constructor() {
@@ -117,6 +118,7 @@ interface MetaDoc {
   _id: string;
   version?: number;
   writing?: boolean;
+  writer?: string;
 }
 
 interface LockDoc {
@@ -201,7 +203,12 @@ async function loadAll(mongo: Db): Promise<Loaded> {
 }
 
 /** Writes back only the rows that differ from the snapshot we started from. */
-async function writeDiff(mongo: Db, before: Loaded, after: DB): Promise<void> {
+async function writeDiff(
+  mongo: Db,
+  before: Loaded,
+  after: DB,
+  assertLease: () => Promise<void>
+): Promise<void> {
   for (const [field, spec] of COLLECTION_ENTRIES) {
     const prevRows = before.rows[field] as Row[];
     const nextRows = after[field] as Row[];
@@ -234,6 +241,7 @@ async function writeDiff(mongo: Db, before: Loaded, after: DB): Promise<void> {
     }
 
     if (ops.length) {
+      await assertLease();
       await mongo.collection<RowDoc>(spec.name).bulkWrite(ops, { ordered: false });
     }
   }
@@ -246,6 +254,7 @@ async function writeDiff(mongo: Db, before: Loaded, after: DB): Promise<void> {
 interface WriteState {
   version: number;
   writing: boolean;
+  writer?: string;
 }
 
 async function readState(mongo: Db): Promise<WriteState> {
@@ -253,6 +262,7 @@ async function readState(mongo: Db): Promise<WriteState> {
   return {
     version: Number(doc?.version ?? 0),
     writing: Boolean(doc?.writing),
+    writer: doc?.writer,
   };
 }
 
@@ -260,14 +270,65 @@ async function readState(mongo: Db): Promise<WriteState> {
  * Marks the database as being written. The version is bumped once the write
  * is finished so readers can detect that they observed a stale snapshot.
  */
-async function setWriteState(mongo: Db, writing: boolean): Promise<void> {
-  await mongo
+async function setWriteState(
+  mongo: Db,
+  writing: boolean,
+  owner: string,
+  changed = true
+): Promise<void> {
+  const result = await mongo
     .collection<MetaDoc>(META_COLLECTION)
     .updateOne(
-      { _id: STATE_ID },
-      writing ? { $set: { writing: true } } : { $set: { writing: false }, $inc: { version: 1 } },
-      { upsert: true }
+      writing
+        ? { _id: STATE_ID }
+        : { _id: STATE_ID, writing: true, writer: owner },
+      writing
+        ? { $set: { writing: true, writer: owner } }
+        : changed
+          ? { $set: { writing: false }, $unset: { writer: "" }, $inc: { version: 1 } }
+          : { $set: { writing: false }, $unset: { writer: "" } },
+      { upsert: writing }
     );
+  if (!writing && result.matchedCount !== 1) {
+    throw new Error("Write state is no longer owned by this writer");
+  }
+}
+
+async function recoverStaleWrite(mongo: Db): Promise<boolean> {
+  const state = await readState(mongo);
+  if (!state.writing) return false;
+  const lock = await mongo.collection<LockDoc>(LOCK_COLLECTION).findOne({ _id: LOCK_ID });
+  if (lock?.expires_at && lock.expires_at.getTime() > Date.now()) return false;
+
+  const owner = await tryAcquireWriteLease(mongo);
+  if (!owner) return false;
+  try {
+    await renewWriteLease(mongo, owner);
+    const filter: Filter<MetaDoc> = { _id: STATE_ID, writing: true };
+    if (state.writer) filter.writer = state.writer;
+    else filter.writer = { $exists: false };
+    const result = await mongo.collection<MetaDoc>(META_COLLECTION).updateOne(
+      filter,
+      { $set: { writing: false }, $unset: { writer: "" }, $inc: { version: 1 } }
+    );
+    if (result.modifiedCount === 1) {
+      console.warn("[store] recovered stale write state");
+      return true;
+    }
+    return false;
+  } finally {
+    await releaseWriteLease(mongo, owner).catch(() => undefined);
+  }
+}
+
+async function waitForWritableState(mongo: Db, deadline: number): Promise<WriteState> {
+  while (Date.now() < deadline) {
+    const state = await readState(mongo);
+    if (!state.writing) return state;
+    if (await recoverStaleWrite(mongo)) continue;
+    await sleep(Math.min(100, deadline - Date.now()));
+  }
+  throw new StoreConsistencyError();
 }
 
 /**
@@ -275,38 +336,122 @@ async function setWriteState(mongo: Db, writing: boolean): Promise<void> {
  * instance cannot block the app forever: the lease expires after
  * {@link LOCK_TTL_MS} and can then be taken over.
  */
-async function acquireWriteLease(mongo: Db): Promise<string> {
+async function tryAcquireWriteLease(mongo: Db): Promise<string | null> {
   const owner = crypto.randomUUID();
-  const deadline = Date.now() + LOCK_WAIT_MS;
+  const now = new Date();
+  const expiresAt = new Date(now.getTime() + LOCK_TTL_MS);
+  const updated = await mongo
+    .collection<LockDoc>(LOCK_COLLECTION)
+    .findOneAndUpdate(
+      {
+        _id: LOCK_ID,
+        $or: [
+          { expires_at: { $lte: now } },
+          { expires_at: { $exists: false } },
+          { owner },
+        ],
+      },
+      { $set: { owner, expires_at: expiresAt } },
+      { returnDocument: "after" }
+    );
+  if (updated) return owner;
 
-  while (Date.now() < deadline) {
-    const now = new Date();
-    const expiresAt = new Date(now.getTime() + LOCK_TTL_MS);
-    const updated = await mongo
+  try {
+    await mongo
       .collection<LockDoc>(LOCK_COLLECTION)
-      .findOneAndUpdate(
-        { _id: LOCK_ID, $or: [{ expires_at: { $lte: now } }, { owner }] },
-        { $set: { owner, expires_at: expiresAt } },
-        { returnDocument: "after" }
-      );
-    if (updated) return owner;
+      .insertOne({ _id: LOCK_ID, owner, expires_at: expiresAt });
+    return owner;
+  } catch (err) {
+    if (!isDuplicateKeyError(err)) throw err;
+    return null;
+  }
+}
 
-    try {
-      await mongo
-        .collection<LockDoc>(LOCK_COLLECTION)
-        .insertOne({ _id: LOCK_ID, owner, expires_at: expiresAt });
-      return owner;
-    } catch (err) {
-      if (!isDuplicateKeyError(err)) throw err;
-    }
+async function acquireWriteLease(mongo: Db): Promise<string> {
+  const deadline = Date.now() + LOCK_WAIT_MS;
+  while (Date.now() < deadline) {
+    const owner = await tryAcquireWriteLease(mongo);
+    if (owner) return owner;
     await sleep(30 + Math.random() * 120);
   }
-
   throw new Error("Timed out waiting for the MongoDB write lease");
+}
+
+async function renewWriteLease(mongo: Db, owner: string): Promise<void> {
+  const now = new Date();
+  const result = await mongo.collection<LockDoc>(LOCK_COLLECTION).updateOne(
+    { _id: LOCK_ID, owner, expires_at: { $gt: now } },
+    { $set: { expires_at: new Date(now.getTime() + LOCK_TTL_MS) } }
+  );
+  if (result.matchedCount !== 1) throw new Error("MongoDB write lease was lost");
+}
+
+function startWriteLeaseHeartbeat(mongo: Db, owner: string) {
+  let lost: unknown;
+  let renewal: Promise<void> | null = null;
+  const renew = () => {
+    if (lost) return Promise.reject(lost);
+    if (renewal) return renewal;
+    renewal = renewWriteLease(mongo, owner)
+      .catch((err) => {
+        lost = err;
+        throw err;
+      })
+      .finally(() => {
+        renewal = null;
+      });
+    return renewal;
+  };
+  const timer = setInterval(() => {
+    void renew().catch(() => undefined);
+  }, Math.floor(LOCK_TTL_MS / 3));
+
+  return {
+    assertHeld: async () => {
+      await renew();
+      if (lost) throw lost;
+    },
+    stop: async () => {
+      clearInterval(timer);
+      if (renewal) await renewal.catch(() => undefined);
+      if (lost) throw lost;
+    },
+  };
 }
 
 async function releaseWriteLease(mongo: Db, owner: string): Promise<void> {
   await mongo.collection<LockDoc>(LOCK_COLLECTION).deleteOne({ _id: LOCK_ID, owner });
+}
+
+async function withWriteLease<T>(
+  mongo: Db,
+  write: (assertLease: () => Promise<void>) => Promise<{ value: T; changed?: boolean }>
+): Promise<T> {
+  const owner = await acquireWriteLease(mongo);
+  const heartbeat = startWriteLeaseHeartbeat(mongo, owner);
+  let stateStarted = false;
+  let completed = false;
+  let changed = true;
+  try {
+    await heartbeat.assertHeld();
+    stateStarted = true;
+    await setWriteState(mongo, true, owner);
+    const outcome = await write(heartbeat.assertHeld);
+    changed = outcome.changed ?? true;
+    completed = true;
+    return outcome.value;
+  } finally {
+    try {
+      await heartbeat.stop();
+      await heartbeat.assertHeld();
+      if (stateStarted) {
+        await setWriteState(mongo, false, owner, completed ? changed : true);
+      }
+    } finally {
+      await releaseWriteLease(mongo, owner).catch(() => undefined);
+      if (completed && changed) invalidateCache();
+    }
+  }
 }
 
 /**
@@ -316,16 +461,44 @@ async function releaseWriteLease(mongo: Db, owner: string): Promise<void> {
  */
 async function loadConsistent(): Promise<DB> {
   const { db: mongo } = await getMongo();
-  for (let attempt = 0; attempt < 3; attempt++) {
-    const before = await readState(mongo);
-    if (before.writing) {
-      await sleep(25 + attempt * 25);
-      continue;
-    }
+  const deadline = Date.now() + READ_CONSISTENCY_WAIT_MS;
+  while (Date.now() < deadline) {
+    const before = await waitForWritableState(mongo, deadline);
     const loaded = await loadAll(mongo);
     const after = await readState(mongo);
     if (!after.writing && before.version === after.version) return loaded.rows;
-    await sleep(25 + attempt * 25);
+    await sleep(Math.min(50, deadline - Date.now()));
+  }
+  throw new StoreConsistencyError();
+}
+
+type CollectionReader = <K extends keyof DB>(
+  field: K,
+  filter?: Filter<RowDoc>
+) => Promise<DB[K]>;
+
+/** Reads only requested rows; the loader may be retried if a concurrent write is detected. */
+export async function readConsistent<T>(
+  load: (read: CollectionReader) => Promise<T>
+): Promise<T> {
+  const { db: mongo } = await getMongo();
+  const deadline = Date.now() + READ_CONSISTENCY_WAIT_MS;
+  while (Date.now() < deadline) {
+    const before = await waitForWritableState(mongo, deadline);
+
+    const read: CollectionReader = async (field, filter = {}) => {
+      const spec = SPECS[field];
+      const docs = await mongo
+        .collection<RowDoc>(spec.name)
+        .find(filter)
+        .sort({ _ord: spec.newestFirst ? -1 : 1 })
+        .toArray();
+      return docs.map(fromDoc) as DB[typeof field];
+    };
+    const result = await load(read);
+    const after = await readState(mongo);
+    if (!after.writing && before.version === after.version) return result;
+    await sleep(Math.min(50, deadline - Date.now()));
   }
   throw new StoreConsistencyError();
 }
@@ -371,14 +544,41 @@ export async function readDB(): Promise<DB> {
   return structuredClone(rows);
 }
 
+/** Marks unread messages directly so repeated polling avoids a full-store mutation. */
+export async function markMessagesRead(conversationId: string, userId: string): Promise<void> {
+  const { db: mongo } = await getMongo();
+  const filter: Filter<RowDoc> = {
+    conversation_id: conversationId,
+    read_by: { $ne: userId },
+  };
+  if (!(await mongo.collection<RowDoc>("messages").findOne(filter, { projection: { _id: 1 } }))) {
+    return;
+  }
+
+  await enqueue(async () => {
+    await withWriteLease(mongo, async (assertLease) => {
+      await assertLease();
+      const result = await mongo
+        .collection<RowDoc>("messages")
+        .updateMany(filter, [
+          {
+            $set: {
+              read_by: { $concatArrays: [{ $ifNull: ["$read_by", []] }, [userId]] },
+            },
+          },
+        ]);
+      return { value: undefined, changed: result.modifiedCount > 0 };
+    });
+  });
+}
+
 /** Replaces the whole database with the given content. */
 export async function writeDB(db: DB): Promise<void> {
   await enqueue(async () => {
     const { db: mongo } = await getMongo();
-    const owner = await acquireWriteLease(mongo);
-    try {
-      await setWriteState(mongo, true);
+    await withWriteLease(mongo, async (assertLease) => {
       for (const [, spec] of COLLECTION_ENTRIES) {
+        await assertLease();
         await mongo.collection<RowDoc>(spec.name).deleteMany({});
       }
       for (const [field, spec] of COLLECTION_ENTRIES) {
@@ -388,13 +588,11 @@ export async function writeDB(db: DB): Promise<void> {
           _id: entityKey(spec, row),
           ...toDoc(spec, row, ordFor(spec, index, rows.length)),
         }));
+        await assertLease();
         await mongo.collection<RowDoc>(spec.name).insertMany(docs, { ordered: false });
       }
-    } finally {
-      await setWriteState(mongo, false).catch(() => undefined);
-      await releaseWriteLease(mongo, owner).catch(() => undefined);
-      invalidateCache();
-    }
+      return { value: undefined };
+    });
   });
 }
 
@@ -405,21 +603,14 @@ export async function writeDB(db: DB): Promise<void> {
 export async function mutate<T>(fn: (db: DB) => T): Promise<T> {
   return enqueue(async () => {
     const { db: mongo } = await getMongo();
-    const owner = await acquireWriteLease(mongo);
-    let written = false;
-    try {
-      await setWriteState(mongo, true);
+    return withWriteLease(mongo, async (assertLease) => {
       const before = await loadAll(mongo);
+      await assertLease();
       const draft = structuredClone(before.rows) as DB;
       const result = fn(draft);
-      await writeDiff(mongo, before, draft);
-      written = true;
-      return result;
-    } finally {
-      await setWriteState(mongo, false).catch(() => undefined);
-      await releaseWriteLease(mongo, owner).catch(() => undefined);
-      if (written) invalidateCache();
-    }
+      await writeDiff(mongo, before, draft, assertLease);
+      return { value: result };
+    });
   });
 }
 

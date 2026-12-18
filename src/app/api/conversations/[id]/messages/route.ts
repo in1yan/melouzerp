@@ -1,18 +1,22 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
-import { mutate, newId, nowISO, readDB } from "@/lib/store";
+import { markMessagesRead, mutate, newId, nowISO, readConsistent } from "@/lib/store";
 import { handleApiError, parseBody, requireUser, ApiError } from "@/lib/api";
-import { notify, userLite } from "@/lib/domain";
+import { notify } from "@/lib/domain";
 import type { Message } from "@/lib/types";
 
 type Ctx = { params: Promise<{ id: string }> };
 
 async function assertParticipant(convId: string, userId: string) {
-  const db = await readDB();
-  const conv = db.conversations.find((c) => c.id === convId);
+  const conv = await readConsistent(async (read) => {
+    const [conv] = await read("conversations", { _id: convId });
+    return conv ?? null;
+  });
   if (!conv) throw new ApiError(404, "Conversation not found");
-  if (!conv.participant_ids.includes(userId)) throw new ApiError(403, "You are not in this conversation");
-  return { conv, db };
+  if (!conv.participant_ids.includes(userId)) {
+    throw new ApiError(403, "You are not in this conversation");
+  }
+  return conv;
 }
 
 export async function GET(req: Request, ctx: Ctx) {
@@ -20,20 +24,31 @@ export async function GET(req: Request, ctx: Ctx) {
     const { id } = await ctx.params;
     const user = await requireUser();
     await assertParticipant(id, user.id);
-    const db = await readDB();
-    const messages = db.messages
-      .filter((m) => m.conversation_id === id)
-      .sort((a, b) => a.created_at.localeCompare(b.created_at))
-      .map((m) => ({ ...m, sender: userLite(db, m.sender_id) }));
+    const messages = await readConsistent(async (read) => {
+      const conversationMessages = await read("messages", { conversation_id: id });
+      const senderIds = [...new Set(conversationMessages.map((message) => message.sender_id))];
+      const senders = senderIds.length ? await read("users", { _id: { $in: senderIds } }) : [];
+      const senderById = new Map(senders.map((sender) => [sender.id, sender]));
+      return conversationMessages
+        .sort((a, b) => a.created_at.localeCompare(b.created_at))
+        .map((message) => {
+          const sender = senderById.get(message.sender_id);
+          return {
+            ...message,
+            sender: sender
+              ? {
+                  id: sender.id,
+                  name: sender.name,
+                  email: sender.email,
+                  avatar_color: sender.avatar_color,
+                }
+              : null,
+          };
+        });
+    });
 
     const markRead = new URL(req.url).searchParams.get("mark_read") === "1";
-    if (markRead) {
-      await mutate((d) => {
-        for (const m of d.messages) {
-          if (m.conversation_id === id && !m.read_by.includes(user.id)) m.read_by.push(user.id);
-        }
-      });
-    }
+    if (markRead) await markMessagesRead(id, user.id);
     return NextResponse.json(messages);
   } catch (err) {
     return handleApiError(err);
@@ -73,8 +88,18 @@ export async function POST(req: Request, ctx: Ctx) {
       return msg;
     });
 
-    const db = await readDB();
-    return NextResponse.json({ ...message, sender: userLite(db, user.id) }, { status: 201 });
+    return NextResponse.json(
+      {
+        ...message,
+        sender: {
+          id: user.id,
+          name: user.name,
+          email: user.email,
+          avatar_color: user.avatar_color,
+        },
+      },
+      { status: 201 }
+    );
   } catch (err) {
     return handleApiError(err);
   }

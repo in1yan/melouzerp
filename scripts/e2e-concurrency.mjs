@@ -166,6 +166,37 @@ async function main() {
   check("write state is released", state?.writing === false, JSON.stringify(state));
   check("version counter advanced", Number(state?.version) > 0, String(state?.version));
 
+  if (!SHARED) {
+    const staleOwner = `e2e-stale-${Date.now()}`;
+    const previousVersion = Number(state?.version ?? 0);
+    const meta = db.collection("_melouz_meta");
+    const locks = db.collection("_melouz_locks");
+    try {
+      await meta.updateOne(
+        { _id: "state" },
+        { $set: { writing: true, writer: staleOwner } }
+      );
+      await locks.updateOne(
+        { _id: "db-writer" },
+        { $set: { owner: staleOwner, expires_at: new Date(Date.now() - 1000) } },
+        { upsert: true }
+      );
+      const readAfterCrash = await api(`/api/dashboard?workspace=${wsId}`, { cookie });
+      const recoveredState = await meta.findOne({ _id: "state" });
+      check(
+        "read recovers an expired writer lease",
+        readAfterCrash.status === 200 && recoveredState?.writing === false
+      );
+      check("stale recovery advances version", Number(recoveredState?.version) > previousVersion);
+    } finally {
+      await meta.updateOne(
+        { _id: "state", writing: true, writer: staleOwner },
+        { $set: { writing: false }, $unset: { writer: "" }, $inc: { version: 1 } }
+      );
+      await locks.deleteOne({ _id: "db-writer", owner: staleOwner });
+    }
+  }
+
   // --- cleanup -----------------------------------------------------------
   // Only the rows this process created are removed — in shared mode the
   // sibling process owns (and removes) the rest.
