@@ -40,17 +40,20 @@ export function Header() {
   const [notifications, setNotifications] = useState<NotificationItem[]>([]);
   const mounted = useSyncExternalStore(emptySubscribe, () => true, () => false);
 
-  const loadNotifications = () => {
-    api<{ notifications: NotificationItem[]; unread: number }>("/api/notifications")
-      .then((data) => {
-        setNotifications(data.notifications);
-        setUnread(data.unread);
-      })
-      .catch(() => {
-        // ignore transient errors
-      });
-  };
+  // const loadNotifications = () => {
+  //   api<{ notifications: NotificationItem[]; unread: number }>("/api/notifications")
+  //     .then((data) => {
+  //       setNotifications(data.notifications);
+  //       setUnread(data.unread);
+  //     })
+  //     .catch(() => {
+  //       // ignore transient errors
+  //     });
+  // };
 
+  const loadNotifications = () => {
+    console.log("blocked notifications");
+  }
   useEffect(() => {
     loadNotifications();
     const id = setInterval(loadNotifications, 45000);
