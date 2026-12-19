@@ -175,6 +175,7 @@ async function ensureIndexes(db: Db): Promise<void> {
   await plain("projects", { workspace_id: 1 });
   await plain("issues", { project_id: 1 });
   await plain("issues", { assignee_id: 1 });
+  await plain("issues", { parent_id: 1 });
   await plain("issue_assignments", { issue_id: 1 });
   await plain("issue_assignments", { user_id: 1 });
   await plain("submission_attachments", { assignment_id: 1 });

@@ -1,16 +1,16 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
-import { markNotificationsRead, readDB } from "@/lib/store";
+import { markNotificationsRead, readConsistent } from "@/lib/store";
 import { requireUser, handleApiError, parseBody } from "@/lib/api";
 
 export async function GET() {
   try {
     const user = await requireUser();
-    const db = await readDB();
-    const notifications = db.notifications
-      .filter((n) => n.user_id === user.id)
-      .sort((a, b) => b.created_at.localeCompare(a.created_at))
-      .slice(0, 50);
+    const notifications = await readConsistent(async (read) =>
+      (await read("notifications", { user_id: user.id }))
+        .sort((a, b) => b.created_at.localeCompare(a.created_at))
+        .slice(0, 50)
+    );
     return NextResponse.json({
       notifications,
       unread: notifications.filter((n) => !n.read).length,

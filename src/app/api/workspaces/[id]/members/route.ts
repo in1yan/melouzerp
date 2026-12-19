@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
-import { mutate, newId, nowISO, readDB } from "@/lib/store";
+import { mutate, newId, nowISO, readConsistent } from "@/lib/store";
 import { requireAdmin, requireMember, handleApiError, parseBody, ApiError } from "@/lib/api";
 import { isAdminRole } from "@/lib/auth";
 import { logActivity, notify } from "@/lib/domain";
@@ -11,11 +11,15 @@ export async function GET(_req: Request, ctx: Ctx) {
   try {
     const { id } = await ctx.params;
     await requireMember(id);
-    const db = await readDB();
-    const members = db.workspace_members
-      .filter((m) => m.workspace_id === id)
-      .map((m) => {
-        const u = db.users.find((x) => x.id === m.user_id);
+    const members = await readConsistent(async (read) => {
+      const workspaceMembers = await read("workspace_members", { workspace_id: id });
+      const users = workspaceMembers.length
+        ? await read("users", { _id: { $in: workspaceMembers.map((member) => member.user_id) } })
+        : [];
+      const userById = new Map(users.map((user) => [user.id, user]));
+
+      return workspaceMembers.map((m) => {
+        const u = userById.get(m.user_id);
         return {
           id: m.id,
           role: m.role,
@@ -25,6 +29,7 @@ export async function GET(_req: Request, ctx: Ctx) {
             : { id: m.user_id, name: "Unknown user", email: "", avatar_color: "#94a3b8" },
         };
       });
+    });
     return NextResponse.json(members);
   } catch (err) {
     return handleApiError(err);

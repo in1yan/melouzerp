@@ -1,70 +1,120 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
-import { mutate, nowISO, readDB } from "@/lib/store";
+import { mutate, nowISO, readConsistent } from "@/lib/store";
 import { requireMember, handleApiError, parseBody, ApiError } from "@/lib/api";
 import { isAdminRole } from "@/lib/auth";
-import { logActivity, notify, issueKey, userLite } from "@/lib/domain";
+import { logActivity, notify, issueKey } from "@/lib/domain";
+import type { Issue } from "@/lib/types";
 import { deleteAttachmentFiles } from "@/lib/attachments";
 
 type Ctx = { params: Promise<{ id: string }> };
 
 async function loadIssue(id: string) {
-  const db = await readDB();
-  const issue = db.issues.find((i) => i.id === id);
-  if (!issue) throw new ApiError(404, "Issue not found");
-  const project = db.projects.find((p) => p.id === issue.project_id);
-  if (!project) throw new ApiError(404, "Issue's project no longer exists");
-  return { db, issue, project };
+  return readConsistent(async (read) => {
+    const [issue] = await read("issues", { _id: id });
+    if (!issue) throw new ApiError(404, "Issue not found");
+    const [project] = await read("projects", { _id: issue.project_id });
+    if (!project) throw new ApiError(404, "Issue's project no longer exists");
+    return { issue, project };
+  });
 }
 
 export async function GET(_req: Request, ctx: Ctx) {
   try {
     const { id } = await ctx.params;
-    const { db, issue, project } = await loadIssue(id);
+    const { issue, project } = await loadIssue(id);
     await requireMember(project.workspace_id);
-    const children = db.issues
-      .filter((i) => i.parent_id === id)
-      .map((i) => ({
-        ...i,
-        key: issueKey(db, i),
-        assignee: userLite(db, i.assignee_id),
-        reporter: userLite(db, i.reporter_id),
-      }));
-    const comments = db.comments
-      .filter((c) => c.issue_id === id)
-      .sort((a, b) => a.created_at.localeCompare(b.created_at))
-      .map((c) => ({ ...c, user: userLite(db, c.user_id) }));
-    const parent = issue.parent_id ? db.issues.find((i) => i.id === issue.parent_id) : null;
-    const assignments = db.issue_assignments
-      .filter((a) => a.issue_id === id)
-      .map((a) => {
-        const u = db.users.find((x) => x.id === a.user_id);
-        const ab = db.users.find((x) => x.id === a.assigned_by);
-        return {
-          ...a,
-          assignee: u ? { id: u.id, name: u.name, avatar_color: u.avatar_color } : null,
-          assigner: ab ? { id: ab.id, name: ab.name } : null,
-          attachments: db.submission_attachments
-            .filter((att) => att.assignment_id === a.id)
-            .map((att) => ({
-              id: att.id,
-              filename: att.filename,
-              content_type: att.content_type,
-              size: att.size,
-              uploaded_at: att.uploaded_at,
+    const detail = await readConsistent(async (read) => {
+      const [children, comments, assignments, parentRows] = await Promise.all([
+        read("issues", { parent_id: id }),
+        read("comments", { issue_id: id }),
+        read("issue_assignments", { issue_id: id }),
+        issue.parent_id ? read("issues", { _id: issue.parent_id }) : Promise.resolve([]),
+      ]);
+      const parent = parentRows[0] ?? null;
+      const userIds = [...new Set([
+        issue.assignee_id,
+        issue.reporter_id,
+        ...children.flatMap((child) => [child.assignee_id, child.reporter_id]),
+        ...assignments.flatMap((assignment) => [assignment.user_id, assignment.assigned_by]),
+        ...comments.map((comment) => comment.user_id),
+      ].filter((userId): userId is string => Boolean(userId)))];
+      const projectIds = [...new Set([
+        issue.project_id,
+        ...children.map((child) => child.project_id),
+        ...(parent ? [parent.project_id] : []),
+      ])];
+      const assignmentIds = assignments.map((assignment) => assignment.id);
+      const [users, projects, attachments] = await Promise.all([
+        userIds.length ? read("users", { _id: { $in: userIds } }) : Promise.resolve([]),
+        read("projects", { _id: { $in: projectIds } }),
+        assignmentIds.length
+          ? read("submission_attachments", { assignment_id: { $in: assignmentIds } })
+          : Promise.resolve([]),
+      ]);
+      const userById = new Map(users.map((user) => [user.id, user]));
+      const projectById = new Map(projects.map((item) => [item.id, item]));
+      const attachmentsByAssignment = new Map<string, typeof attachments>();
+      for (const attachment of attachments) {
+        const rows = attachmentsByAssignment.get(attachment.assignment_id) ?? [];
+        rows.push(attachment);
+        attachmentsByAssignment.set(attachment.assignment_id, rows);
+      }
+      const liteUser = (userId: string | null) => {
+        const user = userId ? userById.get(userId) : undefined;
+        return user
+          ? { id: user.id, name: user.name, email: user.email, avatar_color: user.avatar_color }
+          : null;
+      };
+      const keyFor = (target: Issue) => {
+        const targetProject = projectById.get(target.project_id);
+        return targetProject ? `${targetProject.key}-${target.issue_number}` : target.id;
+      };
+
+      return {
+        key: keyFor(issue),
+        assignee: liteUser(issue.assignee_id),
+        reporter: liteUser(issue.reporter_id),
+        parent: parent ? { id: parent.id, title: parent.title, key: keyFor(parent) } : null,
+        children: children.map((child) => ({
+          ...child,
+          key: keyFor(child),
+          assignee: liteUser(child.assignee_id),
+          reporter: liteUser(child.reporter_id),
+        })),
+        comments: comments
+          .sort((a, b) => a.created_at.localeCompare(b.created_at))
+          .map((comment) => ({ ...comment, user: liteUser(comment.user_id) })),
+        assignments: assignments.map((assignment) => {
+          const user = userById.get(assignment.user_id);
+          const assigner = userById.get(assignment.assigned_by);
+          return {
+            ...assignment,
+            assignee: user
+              ? { id: user.id, name: user.name, avatar_color: user.avatar_color }
+              : null,
+            assigner: assigner ? { id: assigner.id, name: assigner.name } : null,
+            attachments: (attachmentsByAssignment.get(assignment.id) ?? []).map((attachment) => ({
+              id: attachment.id,
+              filename: attachment.filename,
+              content_type: attachment.content_type,
+              size: attachment.size,
+              uploaded_at: attachment.uploaded_at,
             })),
-        };
-      });
+          };
+        }),
+      };
+    });
     return NextResponse.json({
       ...issue,
-      key: issueKey(db, issue),
+      key: detail.key,
       project: { id: project.id, name: project.name, key: project.key, workspace_id: project.workspace_id },
-      assignee: userLite(db, issue.assignee_id),
-      reporter: userLite(db, issue.reporter_id),
-      parent: parent ? { id: parent.id, title: parent.title, key: issueKey(db, parent) } : null,
-      children,
-      comments,
-      assignments,
+      assignee: detail.assignee,
+      reporter: detail.reporter,
+      parent: detail.parent,
+      children: detail.children,
+      comments: detail.comments,
+      assignments: detail.assignments,
     });
   } catch (err) {
     return handleApiError(err);
@@ -96,11 +146,15 @@ export async function PATCH(req: Request, ctx: Ctx) {
       throw new ApiError(403, "Only the issue creator or assignee can change its status");
     }
 
-    if (body.assignee_id) {
-      const db = await readDB();
-      const isMember = db.workspace_members.some(
-        (m) => m.workspace_id === project.workspace_id && m.user_id === body.assignee_id
-      );
+    const assigneeId = body.assignee_id;
+    if (assigneeId) {
+      const isMember = await readConsistent(async (read) => {
+        const [membership] = await read("workspace_members", {
+          workspace_id: project.workspace_id,
+          user_id: assigneeId,
+        });
+        return Boolean(membership);
+      });
       if (!isMember) throw new ApiError(400, "Assignee is not a member of this workspace");
     }
 
